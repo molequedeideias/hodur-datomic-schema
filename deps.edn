@@ -18,5 +18,9 @@
          {:extra-paths ["test"]
           :extra-deps  {lambdaisland/kaocha        {:mvn/version "0.0-189"}
                         nubank/matcher-combinators {:mvn/version "1.2.5"},
-                        midje                      {:mvn/version "1.9.9"}}
+                        midje                      {:mvn/version "1.9.9"}
+                        ;; REF-114: hodur-engine.octopus (carregado pelos testes)
+                        ;; usa meander.strategy.epsilon; sem isto `-M:test` nao
+                        ;; carrega a namespace de teste.
+                        meander/epsilon            {:mvn/version "0.0.383"}}
           #_#_:main-opts   ["-m" "kaocha.runner"]}}}

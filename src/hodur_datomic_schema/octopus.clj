@@ -84,15 +84,17 @@
 
 
 (def ^:private table-customized-datomic-db-atributes-for-fields
+  ;; NOTA REF-114: :model.attr/dominio (inferido pelo :type) e
+  ;; :model.attr/dominios-que-pode-referenciar (explicito) NAO entram aqui;
+  ;; ambos alimentam :formiguinhas/dominios-que-pode-referenciar e sao tratados
+  ;; de forma deterministica/validada por `assoc-dominios`.
   {:model.attr/calculado?                    :formiguinhas/calculado?
    :model.attr/apenas-runtime?               :formiguinhas/apenas-runtime?
    :model.attr/estrategia-calculo            :formiguinhas/estrategia-calculo
    :model.attr/metodo-de-calculo             :formiguinhas/metodo-de-calculo
-   :model.attr/dominio                       :formiguinhas/dominios-que-pode-referenciar
    :model.attr/metadados-evento-externo?     :formiguinhas/atributo-metadados-evento-externo?
    :model.attr/persiste-estado-workflow?     :formiguinhas/atributo-que-persiste-estado-workflow?
-   :model.attr/restricoes-persistencia       :formiguinhas/restricoes-persistencia
-   :model.attr/dominios-que-pode-referenciar :formiguinhas/dominios-que-pode-referenciar})
+   :model.attr/restricoes-persistencia       :formiguinhas/restricoes-persistencia})
 
 (def ^:private table-customized-datomic-db-atributes-for-enums
   {:model.enum/dominio :formiguinhas/dominio})
@@ -123,6 +125,44 @@
                    a))
                m field)))
 
+(defn ^:private assoc-dominios
+  "REF-114 (contrato REF-113, itens 3 e 4): resolve o
+  :formiguinhas/dominios-que-pode-referenciar de um atributo consumidor.
+
+  - inferido  (`:model.attr/dominio`, escalar): adicionado pelo engine quando o
+    `:type` do atributo aponta para um enum estrutural Hodur.
+  - explicito (`:model.attr/dominios-que-pode-referenciar`, lista): declarado no
+    proprio atributo (inclusive para dominios instalados via EDN fora do Hodur).
+
+  Regras:
+  - havendo valor explicito, ele e preservado;
+  - havendo inferido e explicito, o inferido precisa estar contido na lista
+    explicita, senao falha com ex-info;
+  - havendo apenas inferido, usa o escalar inferido."
+  [m {explicito :model.attr/dominios-que-pode-referenciar
+      inferido  :model.attr/dominio
+      :as       field}]
+  (cond
+    (some? explicito)
+    (do
+      (when (and (some? inferido)
+                 (not (contains? (set (if (coll? explicito) explicito [explicito]))
+                                 inferido)))
+        (throw (ex-info (str "REF-114: dominio explicito incompativel. O :type do atributo '"
+                             (:field/name field) "' infere o dominio " inferido
+                             ", que nao esta contido em :model.attr/dominios-que-pode-referenciar "
+                             explicito ".")
+                        {:erro                :dominio-incompativel
+                         :atributo            (:field/name field)
+                         :dominio-inferido    inferido
+                         :dominios-explicitos explicito})))
+      (assoc m :formiguinhas/dominios-que-pode-referenciar explicito))
+
+    (some? inferido)
+    (assoc m :formiguinhas/dominios-que-pode-referenciar inferido)
+
+    :else m))
+
 (defn ^:private assoc-attributes-for-enums
   [m field]
   (let [table table-customized-datomic-db-atributes-for-enums]
@@ -151,6 +191,7 @@
                                                defaults-customized-datomic-db-atributes))
 
           (not is-enum?) (-> (assoc-attributes field)
+                             (assoc-dominios field)
                              (assoc-optionality field))
 
           is-enum? (assoc-attributes-for-enums field)
@@ -175,11 +216,26 @@
 ;; Public functions
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+(defn ^:private enums-referenciados
+  "REF-114 (contrato REF-113, item 5): conjunto de entity-ids de tipos enum que
+  possuem ao menos um atributo consumidor real (algum `:field/type` aponta para
+  eles). Enums fora desse conjunto sao orfaos e nao geram tx-data."
+  [conn]
+  (set (d/q '[:find [?type ...]
+              :where
+              [?type :type/enum true]
+              [?field :field/type ?type]]
+            @conn)))
+
 (defn schema-atributos-e-enums
-  "Diferença da implementação core é que ele gera atributos de interfaces"
+  "Diferença da implementação core é que ele gera atributos de interfaces.
+
+  REF-114: enums orfaos (declarados sem atributo consumidor) sao removidos antes
+  da geracao e enums consumidos sem :model.attr/dominio falham com ex-info."
   [conn]
   (let [selector '[* {:field/_parent
                       [* {:field/type [*]}]}]
+        referenciados (enums-referenciados conn)
         eids (-> (q/q '[:find ?e
                         :where
                         [?e :datomic/tag true]
@@ -190,7 +246,19 @@
                  vec flatten)
         types (->> eids
                    (d/pull-many @conn selector)
-                   (sort-by :type/name))]
+                   (sort-by :type/name)
+                   ;; item 5: descarta enums orfaos (sem consumidor real)
+                   (remove (fn [{:keys [type/enum db/id]}]
+                             (and enum (not (referenciados id))))))]
+    ;; itens 1 e 2: enum consumido obrigatoriamente declara :model.attr/dominio
+    (doseq [{enum :type/enum id :db/id nome :type/name dominio :model.attr/dominio} types]
+      (when (and enum (nil? dominio))
+        (throw (ex-info (str "REF-114: enum Hodur '" nome
+                             "' e usado pelo plugin mas nao declara :model.attr/dominio. "
+                             "Use ^{:enum true :model.attr/dominio :seu.dominio/x}.")
+                        {:erro  :enum-sem-dominio
+                         :enum  nome
+                         :db/id id}))))
     (->> types
          (reduce (fn [c t]
                    (concat c (get-type t)))
@@ -198,10 +266,19 @@
          vec)))
 
 (defn schema-dominios-enums
+  "REF-114: gera os dominios apenas dos enums Hodur consumidos (com
+  :model.attr/dominio e atributo consumidor). Enums orfaos nao geram dominio e
+  dominios instalados externamente (EDN) nao sao adotados aqui."
   [conn]
-  (let [dominios (d/q '[:find [?dominio ...]
-                        :where [_ :model.attr/dominio ?dominio]]
-                      @conn)]
+  (let [referenciados (enums-referenciados conn)
+        dominios (->> (d/q '[:find ?type ?dominio
+                             :where
+                             [?type :type/enum true]
+                             [?type :model.attr/dominio ?dominio]]
+                           @conn)
+                      (filter (fn [[type _]] (referenciados type)))
+                      (map second)
+                      distinct)]
 
     (mapv (fn [enum] {:db/doc   (str "Enums do domínio " enum)
                       :db/ident enum})

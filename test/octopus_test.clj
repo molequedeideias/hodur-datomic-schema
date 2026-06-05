@@ -20,6 +20,12 @@
       engine/init-schema
       datomic-core/schema))
 
+(defn ^:private capturar-ex-data
+  "Executa o thunk e devolve o ex-data da ExceptionInfo lançada (nil se não lançar)."
+  [thunk]
+  (try (thunk) nil
+       (catch clojure.lang.ExceptionInfo e (ex-data e))))
+
 (deftest test-expansion-comportamento-core
   "Alguns comportamento padrão para entendimento. Lembrar que o plugfin datomic normal gera um unico vetr de transacoes"
   (facts "sobre o comportamento dos tags-recursives"
@@ -464,6 +470,98 @@
                   (fact "Gera corretamente ps dominios de enums na primeira posicao do vetor de transacoes"
                         (set (select [FIRST ALL :db/ident] s))
                         => #{:enum/employment-type :enum/estado-workflow.employee :enum/estado-workflow.person :enum/estados-workflow})))))
+
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; REF-114: contrato dos enums canonicos (importado da REF-113)
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(deftest ref-114-enums-canonicos
+
+  (facts "enum-com-dominio: enum Hodur com :model.attr/dominio gera dominio e valores com :formiguinhas/dominio"
+         (let [s (schema->datomic '[^{:datomic/tag true} default
+                                    Pedido [^StatusPedido status]
+                                    ^{:enum               true
+                                      :model.attr/dominio :enum.foo/status}
+                                    StatusPedido [ABERTO FECHADO]])]
+           (fact "o dominio do enum aparece na primeira posicao do vetor de transacoes"
+                 (set (select [FIRST ALL :db/ident] s)) => #{:enum.foo/status})
+           (fact "os valores do enum carregam :formiguinhas/dominio"
+                 (set (select [ALL FIRST]
+                              (select [(nthpath 1) ALL (collect-one :db/ident) (must :formiguinhas/dominio)] s)))
+                 => #{:status-pedido/aberto :status-pedido/fechado})))
+
+  (facts "enum-sem-dominio: enum Hodur consumido sem :model.attr/dominio falha com ex-info localizavel"
+         (let [modelo '[^{:datomic/tag true} default
+                        Pedido [^StatusPedido status]
+                        ^{:enum true}
+                        StatusPedido [ABERTO FECHADO]]]
+           (fact "lanca ExceptionInfo"
+                 (schema->datomic modelo) => (throws clojure.lang.ExceptionInfo))
+           (fact "o ex-data identifica o enum problematico"
+                 (capturar-ex-data #(schema->datomic modelo))
+                 => (match {:erro :enum-sem-dominio
+                            :enum "StatusPedido"}))))
+
+  (facts "atributo-infere-dominio: atributo cujo :type aponta enum recebe dominio inferido"
+         (let [s (schema->datomic '[^{:datomic/tag true} default
+                                    Pedido [^StatusPedido status]
+                                    ^{:enum               true
+                                      :model.attr/dominio :enum.foo/status}
+                                    StatusPedido [ABERTO FECHADO]])]
+           (fact "o atributo recebe :formiguinhas/dominios-que-pode-referenciar inferido pelo :type"
+                 (select-one [(nthpath 1) ALL (pred #(= (:db/ident %) :pedido/status))] s)
+                 => (match {:formiguinhas/dominios-que-pode-referenciar :enum.foo/status}))))
+
+  (facts "atributo-dominio-explicito-compativel: dominio explicito compativel e preservado"
+         (let [s (schema->datomic '[^{:datomic/tag true} default
+                                    Pedido [^{:type                                     StatusPedido
+                                              :model.attr/dominios-que-pode-referenciar [:enum.foo/status]} status]
+                                    ^{:enum               true
+                                      :model.attr/dominio :enum.foo/status}
+                                    StatusPedido [ABERTO FECHADO]])]
+           (fact "o valor explicito (lista) e preservado"
+                 (select-one [(nthpath 1) ALL (pred #(= (:db/ident %) :pedido/status))] s)
+                 => (match {:formiguinhas/dominios-que-pode-referenciar [:enum.foo/status]}))))
+
+  (facts "atributo-dominio-explicito-incompativel: dominio explicito divergente do inferido falha com ex-info"
+         (let [modelo '[^{:datomic/tag true} default
+                        Pedido [^{:type                                     StatusPedido
+                                  :model.attr/dominios-que-pode-referenciar [:enum.bar/outro]} status]
+                        ^{:enum               true
+                          :model.attr/dominio :enum.foo/status}
+                        StatusPedido [ABERTO FECHADO]]]
+           (fact "lanca ExceptionInfo"
+                 (schema->datomic modelo) => (throws clojure.lang.ExceptionInfo))
+           (fact "o ex-data expoe dominio inferido e dominios explicitos"
+                 (capturar-ex-data #(schema->datomic modelo))
+                 => (match {:erro                :dominio-incompativel
+                            :dominio-inferido    :enum.foo/status
+                            :dominios-explicitos [:enum.bar/outro]}))))
+
+  (facts "coexistencia-edn: enum Hodur novo coexiste com dominio externo (EDN) referenciado explicitamente"
+         (let [s (schema->datomic '[^{:datomic/tag true} default
+                                    Pedido [^StatusPedido status
+                                            ^{:datomic/type                             :db.type/ref
+                                              :model.attr/dominios-que-pode-referenciar [:enum.edn/externo]}
+                                            externo]
+                                    ^{:enum               true
+                                      :model.attr/dominio :enum.foo/status}
+                                    StatusPedido [ABERTO FECHADO]])]
+           (fact "o schema Hodur gera apenas o dominio do enum Hodur (nao adota o dominio externo/EDN)"
+                 (set (select [FIRST ALL :db/ident] s)) => #{:enum.foo/status})
+           (fact "o atributo que referencia o dominio externo preserva a lista explicita"
+                 (select-one [(nthpath 1) ALL (pred #(= (:db/ident %) :pedido/externo))] s)
+                 => (match {:formiguinhas/dominios-que-pode-referenciar [:enum.edn/externo]}))))
+
+  (facts "enum-orfao: enum declarado mas sem atributo consumidor nao gera tx-data por padrao"
+         (let [s (schema->datomic '[^{:datomic/tag true} default
+                                    Pedido [^String nome]
+                                    ^{:enum               true
+                                      :model.attr/dominio :enum.orfao/x}
+                                    EnumOrfao [A B]])]
+           (fact "nem o dominio nem os valores do enum orfao aparecem na tx-data"
+                 (set (select [ALL ALL :db/ident] s)) => #{:pedido/nome}))))
 
 
 
